@@ -22,24 +22,59 @@ CANONICAL_COLUMNS = [
 ]
 
 
+def _to_ny_time(ts_col: pd.Series) -> pd.Series:
+    """Convert an event-timestamp column (epoch-ns or datetime) to America/New_York time."""
+    if ts_col.dtype == "int64" or ts_col.dtype.kind in ("i", "u"):
+        dt = pd.to_datetime(ts_col.astype("int64"), unit="ns", utc=True)
+    else:
+        dt = pd.to_datetime(ts_col, utc=True)
+    return dt.dt.tz_convert(NY_TZ)
+
+
+def _extract_ny_date_series(df: pd.DataFrame) -> pd.Series | None:
+    """Extract YYYY-MM-DD trading dates in America/New_York from timestamp columns or index."""
+    for col in ("ts_recv", "ts_event"):
+        if col in df.columns:
+            return _to_ny_time(df[col]).dt.strftime("%Y-%m-%d")
+
+    if isinstance(df.index, pd.DatetimeIndex):
+        idx_series = pd.Series(df.index)
+        if idx_series.dt.tz is None:
+            idx_dt = idx_series.dt.tz_localize("UTC").dt.tz_convert(NY_TZ)
+        else:
+            idx_dt = idx_series.dt.tz_convert(NY_TZ)
+        return idx_dt.dt.strftime("%Y-%m-%d")
+
+    return None
+
+
 def parse_opra_definitions(def_df: pd.DataFrame) -> pd.DataFrame:
-    """Extract and normalise Databento OPRA.PILLAR definition rows."""
+    """Extract and normalise Databento OPRA.PILLAR definition rows keyed by (date, instrument_id)."""
+    base_cols = ["date", "instrument_id", "strike", "expiry", "right", "multiplier"]
     if def_df.empty:
-        return pd.DataFrame(columns=["instrument_id", "strike", "expiry", "right", "multiplier"])
+        return pd.DataFrame(columns=base_cols)
 
     df = def_df.copy()
+    date_series = _extract_ny_date_series(df)
+    has_date = date_series is not None
+    df = df.reset_index(drop=True)
+    if has_date:
+        df["date"] = date_series.reset_index(drop=True)
+
     if "raw_symbol" not in df.columns and "symbol" in df.columns:
         df = df.rename(columns={"symbol": "raw_symbol"})
 
     raw_exp = df.get("expiration")
     if raw_exp is None:
-        return pd.DataFrame(columns=["instrument_id", "strike", "expiry", "right", "multiplier"])
+        return pd.DataFrame(columns=base_cols)
     try:
         expiry_series = pd.to_datetime(raw_exp, errors="coerce")
     except Exception:
-        return pd.DataFrame(columns=["instrument_id", "strike", "expiry", "right", "multiplier"])
+        return pd.DataFrame(columns=base_cols)
     df["expiry"] = expiry_series.dt.strftime("%Y-%m-%d")
     df = df.dropna(subset=["expiry"]).copy()
+    if has_date:
+        df = df.dropna(subset=["date"]).copy()
 
     strike_col = "strike_price" if "strike_price" in df.columns else "strike"
     df["strike"] = pd.to_numeric(df.get(strike_col, float("nan")), errors="coerce")
@@ -65,7 +100,7 @@ def parse_opra_definitions(def_df: pd.DataFrame) -> pd.DataFrame:
     )
     df = df.loc[valid].copy()
     if df.empty:
-        return pd.DataFrame(columns=["instrument_id", "strike", "expiry", "right", "multiplier"])
+        return pd.DataFrame(columns=base_cols)
 
     if "instrument_id" not in df.columns:
         df["instrument_id"] = (
@@ -73,17 +108,12 @@ def parse_opra_definitions(def_df: pd.DataFrame) -> pd.DataFrame:
             + df["right"] + df["strike"].astype(str)
         )
 
-    df = df.sort_values("instrument_id").drop_duplicates(subset=["instrument_id"], keep="last")
-    return df[["instrument_id", "strike", "expiry", "right", "multiplier"]].reset_index(drop=True)
-
-
-def _to_ny_time(ts_col: pd.Series) -> pd.Series:
-    """Convert an event-timestamp column (epoch-ns or datetime) to America/New_York time."""
-    if ts_col.dtype == "int64" or ts_col.dtype.kind in ("i", "u"):
-        dt = pd.to_datetime(ts_col.astype("int64"), unit="ns", utc=True)
-    else:
-        dt = pd.to_datetime(ts_col, utc=True)
-    return dt.dt.tz_convert(NY_TZ)
+    dedup_keys = ["date", "instrument_id"] if has_date else ["instrument_id"]
+    df = df.sort_values(dedup_keys).drop_duplicates(subset=dedup_keys, keep="last")
+    out_cols = ["date", "instrument_id", "strike", "expiry", "right", "multiplier"] if has_date else [
+        "instrument_id", "strike", "expiry", "right", "multiplier"
+    ]
+    return df[out_cols].reset_index(drop=True)
 
 
 def extract_daily_nbbo_snapshot(
@@ -167,11 +197,11 @@ def extract_daily_nbbo_snapshot(
     result["ask"] = last["ask_val"].values
     result["mid"] = 0.5 * (result["bid"] + result["ask"])
 
-    if bid_sz_col and bid_sz_col in df.columns:
+    if bid_sz_col and bid_sz_col in last.columns:
         result["bid_size"] = pd.to_numeric(last[bid_sz_col], errors="coerce").fillna(0).astype(int)
     else:
         result["bid_size"] = 0
-    if ask_sz_col and ask_sz_col in df.columns:
+    if ask_sz_col and ask_sz_col in last.columns:
         result["ask_size"] = pd.to_numeric(last[ask_sz_col], errors="coerce").fillna(0).astype(int)
     else:
         result["ask_size"] = 0
@@ -260,7 +290,8 @@ def build_opra_backtest_chain(
     if rv_table.empty:
         return pd.DataFrame(columns=CANONICAL_COLUMNS)
 
-    merged = snapshot.merge(parsed, on="instrument_id", how="inner")
+    join_keys = ["date", "instrument_id"] if "date" in parsed.columns else ["instrument_id"]
+    merged = snapshot.merge(parsed, on=join_keys, how="inner")
     if merged.empty:
         return pd.DataFrame(columns=CANONICAL_COLUMNS)
 
@@ -278,6 +309,29 @@ def build_opra_backtest_chain(
 
     T = (merged["dte"] / 365.25).clip(lower=1e-6).values
     S = merged["spot"].values * np.exp(-dividend_yield * T)  # dividend-discounted per bsm_implied_vols docs
+    K = merged["strike"].values
+    r = np.full_like(T, risk_free_rate)
+    flags = merged["right"].values
+    prices = merged["mid"].values
+
+    # Pre-filter non-positive mids and quotes at/below discounted intrinsic value to avoid fast_vollib warnings
+    is_call = np.char.lower(np.asarray(flags, dtype=str)) == "c"
+    disc_strike = K * np.exp(-r * T)
+    intrinsic = np.where(is_call, np.maximum(S - disc_strike, 0.0), np.maximum(disc_strike - S, 0.0))
+    invertible = (
+        np.isfinite(prices)
+        & np.isfinite(S)
+        & np.isfinite(K)
+        & (prices > 0.0)
+        & (prices > intrinsic + 1e-6)
+    )
+
+    merged = merged.loc[invertible].copy()
+    if merged.empty:
+        return pd.DataFrame(columns=CANONICAL_COLUMNS)
+
+    T = (merged["dte"] / 365.25).clip(lower=1e-6).values
+    S = merged["spot"].values * np.exp(-dividend_yield * T)
     K = merged["strike"].values
     r = np.full_like(T, risk_free_rate)
     flags = merged["right"].values

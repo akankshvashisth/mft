@@ -1,3 +1,4 @@
+"""P-measure Monte Carlo & 2D Spot x Vol scenario pricer for multi-leg option combos."""
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
@@ -21,7 +22,7 @@ TAIL_CORR_DOWN = 0.85
 TAIL_CORR_UP = 0.40
 BETA_LEV = 0.7
 VOL_OF_VOL_FRAC = 0.35
-SKEW_SLOPE = 0.25  # Sticky-delta skew slope: ∆σ per unit ∆ln(K/F)
+SKEW_SLOPE = 0.25  # Sticky-delta skew slope: delta_sigma per unit delta_ln(K/F)
 MIN_VOL = 0.03
 
 
@@ -29,7 +30,9 @@ def fast_vollib_price(S, K, t, r, sigma, flag, q) -> np.ndarray:
     """fast_vollib Black-Scholes with a continuous dividend yield: spot discounted by exp(-q t), true rate r."""
     from fast_vollib import fast_black_scholes  # Lazy: tests inject src.quant.black_scholes.bsm_prices instead
 
-    spot_ex_div = np.asarray(S, dtype=np.float64) * np.exp(-np.asarray(q, dtype=np.float64) * np.asarray(t, dtype=np.float64))
+    spot_ex_div = np.asarray(S, dtype=np.float64) * np.exp(
+        -np.asarray(q, dtype=np.float64) * np.asarray(t, dtype=np.float64)
+    )
     return np.asarray(
         fast_black_scholes(S=spot_ex_div, K=K, t=t, r=r, sigma=sigma, flag=flag, return_as="numpy"),
         dtype=np.float64,
@@ -62,8 +65,12 @@ def round_trip_friction_usd(
 
 
 def defined_risk_margin_usd(combo: CandidateCombo, grid: list[list[float]]) -> float:
-    """Width minus credit for defined-risk spreads, else the worst stress loss (floors $100 / $500)."""
+    """Defined-risk margin per 1-lot: width minus credit for credit spreads, debit paid for debit combos,
+    else the worst stress-grid loss (floors $100 / $500)."""
     if combo.max_width > 0.0:
+        if combo.net_credit < 0.0:
+            # Debit structures (e.g. calendar spreads, long butterflies): max loss is debit paid
+            return max(-combo.net_credit * 100.0, 100.0)
         return max((combo.max_width - combo.net_credit) * 100.0, 100.0)
     return max(abs(min(min(r) for r in grid)), 500.0)
 
@@ -99,10 +106,11 @@ class ScenarioPricer:
 
     Every evaluation draws its scenarios from a deterministic local ``default_rng(seed)`` (Common Random
     Numbers), so candidates are compared on identical paths regardless of evaluation order.
-    price_fn defaults to fast_vollib; bsm_prices (QuantLib) is a drop-in alternative that the tests inject.
+    ``price_fn`` defaults to ``fast_vollib_price``; ``bsm_prices`` (QuantLib / fast_vollib) is a drop-in
+    alternative that tests can inject.
 
-    Uses Student-t (:math:`\nu=5`) spot shocks with tail correlation (0.85 down / 0.40 up),
-    leverage-correlated IV shocks (β=0.7), and sticky-delta skew slide.  Friction deducts entry
+    Uses Student-t (nu=5) spot shocks with tail correlation (0.85 down / 0.40 up),
+    leverage-correlated IV shocks (beta=0.7), and sticky-delta skew slide. Friction deducts entry
     **and** exit costs when ``horizon_days < combo.ttm_days``.
     """
 
@@ -125,25 +133,55 @@ class ScenarioPricer:
     def _reprice_combo_vectors(
         self,
         combo: CandidateCombo,
-        spot_vec: np.ndarray,
-        vol_shift_vec: np.ndarray,
+        spot_vec: np.ndarray | float,
+        vol_shift_vec: np.ndarray | float,
         rem_ttm_years: float,
+        horizon_days: float | None = None,
     ) -> np.ndarray:
-        """Vectorized valuation across N scenarios for all legs in combo: P&L per 1-lot vs the legs' mids."""
-        n = len(spot_vec)
+        """Vectorized BSM valuation across N scenarios for all legs in combo.
+
+        Supports per-leg ``ttm_days`` for multi-expiry structures (e.g., calendar spreads)
+        while preserving identical single-expiry behavior when ``leg.ttm_days`` is ``None``.
+        """
+        spot_arr, vol_arr = np.broadcast_arrays(
+            np.asarray(spot_vec, dtype=np.float64),
+            np.asarray(vol_shift_vec, dtype=np.float64),
+        )
+        out_shape = spot_arr.shape
+        spot_flat = spot_arr.ravel()
+        vol_flat = vol_arr.ravel()
+        n = spot_flat.size
+
         total_val_per_share = np.zeros(n, dtype=np.float64)
-        T = np.full(n, max(rem_ttm_years, 1e-6), dtype=np.float64)
-        r = np.full(n, combo.risk_free_rate, dtype=np.float64)
-        q = np.full(n, combo.dividend_yield, dtype=np.float64)
+        held_days = min(horizon_days, combo.ttm_days) if horizon_days is not None else None
+
+        # Sticky-delta skew slide: delta_ln(K / F) ~ -ln(S_new / S_old)
+        safe_spot0 = max(combo.spot, 1e-6)
+        delta_log_moneyness = -np.log(np.maximum(spot_flat, 1e-6) / safe_spot0)
+        skew_shift = SKEW_SLOPE * delta_log_moneyness
+
+        r_vec = np.full(n, combo.risk_free_rate, dtype=np.float64)
+        q_vec = np.full(n, combo.dividend_yield, dtype=np.float64)
 
         for leg in combo.legs:
+            if leg.ttm_days is not None and held_days is not None:
+                leg_rem_years = max((leg.ttm_days - held_days) / DAYS_PER_YEAR, 1e-6)
+            else:
+                leg_rem_years = max(rem_ttm_years, 1e-6)
+
             K = np.full(n, leg.strike, dtype=np.float64)
+            T = np.full(n, leg_rem_years, dtype=np.float64)
             flag = np.full(n, "c" if leg.right == "C" else "p")
-            sigma = np.clip(leg.svi_iv + vol_shift_vec, 0.03, 3.0)
-            leg_prices = np.asarray(self.price_fn(spot_vec, K, T, r, sigma, flag, q), dtype=np.float64)
+            sigma = np.clip(leg.svi_iv + vol_flat + skew_shift, MIN_VOL, 3.0)
+
+            leg_prices = np.asarray(
+                self.price_fn(spot_flat, K, T, r_vec, sigma, flag, q_vec),
+                dtype=np.float64,
+            ).ravel()
+            # Entry cashflow at mid: -side * leg.mid; Exit value at horizon: +side * leg_prices
             total_val_per_share += leg.side * leg.qty * (leg_prices - leg.mid)
 
-        return total_val_per_share * 100.0
+        return (total_val_per_share * 100.0).reshape(out_shape)
 
     def friction_usd(self, combo: CandidateCombo) -> float:
         return friction_usd(combo.legs, self.slippage_fraction, self.commission_per_leg)
@@ -158,10 +196,10 @@ class ScenarioPricer:
     ) -> RiskAssessment:
         """Runs P-measure Monte Carlo EV/VaR/ES + deterministic 2D Spot x Vol stress grid.
 
-        Shock model (Student-t ν=5 with tail correlation, leverage vol shock, sticky-delta skew):
+        Shock model (Student-t nu=5 with tail correlation, leverage vol shock, sticky-delta skew):
         - Spot returns are Student-t(5) scaled to unit variance.
         - Tail correlation: 0.85 on down moves, 0.40 on up moves.
-        - IV shock = -β * r_S + η * sqrt(dt) * Z_vol + skew_slope * ∆ln(K/F).
+        - IV shock = -beta * r_S + eta * sqrt(dt) * Z_vol + skew_slope * delta_ln(K/F).
         - Common Random Numbers via deterministic ``default_rng(self.seed)``.
         - Friction: entry-only when held to expiry, else round-trip (entry + exit).
         """
@@ -183,7 +221,7 @@ class ScenarioPricer:
         rng = np.random.default_rng(self.seed)
         scale_t = np.sqrt((STUDENT_T_DOF - 2.0) / STUDENT_T_DOF)  # unit-variance scaling
 
-        # Student-t 5 spot draws (scaled to unit variance by multiplying by scale_t)
+        # Student-t(5) spot draws scaled to unit variance
         z_spot_raw = rng.standard_t(df=STUDENT_T_DOF, size=self.n_scenarios) * scale_t
 
         # Tail correlation: mix market and idiosyncratic components
@@ -192,7 +230,7 @@ class ScenarioPricer:
         rho = np.where(z_market < 0.0, TAIL_CORR_DOWN, TAIL_CORR_UP)
         z_spot = rho * z_market + np.sqrt(1.0 - rho ** 2) * z_idio
 
-        # Leverage-correlated vol shock (matching WP-3's portfolio_horizon_var_es)
+        # Leverage-correlated vol shock
         z_vol_raw = rng.standard_normal(size=self.n_scenarios)
         r_S = realized_vol_p * np.sqrt(dt_years) * z_spot  # log-return
         vol_shift_sim = -BETA_LEV * r_S + VOL_OF_VOL_FRAC * realized_vol_p * np.sqrt(dt_years) * z_vol_raw
@@ -201,14 +239,22 @@ class ScenarioPricer:
         drift = (combo.risk_free_rate - combo.dividend_yield - 0.5 * realized_vol_p ** 2) * dt_years
         spot_sim = combo.spot * np.exp(drift + realized_vol_p * np.sqrt(dt_years) * z_spot)
 
-        net_pnl = self._reprice_combo_vectors(combo, spot_sim, vol_shift_sim, rem_ttm_years) - friction
+        gross_pnl = self._reprice_combo_vectors(
+            combo, spot_sim, vol_shift_sim, rem_ttm_years, horizon_days=horizon_days
+        )
+        net_pnl = gross_pnl - friction
         tail = tail_metrics(net_pnl)
 
         # 2D Spot x Vol Scenario P&L Grid at horizon_days
         grid = shock_grid(
             SPOT_SHOCKS,
             VOL_SHOCKS,
-            lambda ds, dv: self._reprice_combo_vectors(combo, combo.spot * (1.0 + ds), dv, rem_ttm_years) - friction,
+            lambda ds, dv: (
+                self._reprice_combo_vectors(
+                    combo, combo.spot * (1.0 + ds), dv, rem_ttm_years, horizon_days=horizon_days
+                )
+                - friction
+            ),
         )
         margin_est = defined_risk_margin_usd(combo, grid)
 
